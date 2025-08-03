@@ -1,0 +1,109 @@
+-- Script ksqlDB para análise de vendas em tempo real
+
+-- Desabilitar o processamento automático de tópicos
+SET 'auto.offset.reset' = 'earliest';
+
+-- Criar um stream a partir do tópico de pedidos
+CREATE OR REPLACE STREAM orders_stream (
+    order_id INT,
+    customer_id STRING,
+    product_id INT,
+    product_name STRING,
+    quantity INT,
+    unit_price DOUBLE,
+    total_price DOUBLE,
+    status STRING,
+    payment_method STRING,
+    order_date STRING
+) WITH (
+    kafka_topic='sales.orders',
+    value_format='JSON',
+    partitions=1
+);
+
+-- Criar uma tabela com as estatísticas de vendas por produto
+CREATE OR REPLACE TABLE product_sales AS
+    SELECT
+        product_id,
+        product_name,
+        COUNT(*) AS total_orders,
+        SUM(quantity) AS total_quantity_sold,
+        SUM(total_price) AS total_revenue,
+        SUM(total_price) / SUM(quantity) AS avg_price_per_unit
+    FROM orders_stream
+    WINDOW TUMBLING (SIZE 1 HOUR)
+    GROUP BY product_id, product_name
+    EMIT CHANGES;
+
+-- Criar um stream para pedidos de alto valor (acima de R$ 1000)
+CREATE OR REPLACE STREAM high_value_orders AS
+    SELECT *
+    FROM orders_stream
+    WHERE total_price > 1000
+    EMIT CHANGES;
+
+-- Criar uma tabela com o total de vendas por método de pagamento
+CREATE OR REPLACE TABLE sales_by_payment_method AS
+    SELECT
+        payment_method,
+        COUNT(*) AS total_orders,
+        SUM(total_price) AS total_revenue
+    FROM orders_stream
+    WINDOW TUMBLING (SIZE 1 HOUR)
+    GROUP BY payment_method
+    EMIT CHANGES;
+
+-- Criar um stream para pedidos recentes (últimos 15 minutos)
+CREATE OR REPLACE STREAM recent_orders AS
+    SELECT *
+    FROM orders_stream
+    WHERE UNIX_TIMESTAMP() - UNIX_TIMESTAMP(order_date) / 1000 <= 900  -- 15 minutos em segundos
+    EMIT CHANGES;
+
+-- Criar um stream para alertas de estoque baixo (quando a quantidade vendida em 1 hora for maior que 5)
+CREATE OR REPLACE STREAM low_stock_alerts AS
+    SELECT
+        product_id,
+        product_name,
+        SUM(quantity) AS hourly_quantity_sold
+    FROM orders_stream
+    WINDOW TUMBLING (SIZE 1 HOUR)
+    GROUP BY product_id, product_name
+    HAVING SUM(quantity) > 5
+    EMIT CHANGES;
+
+-- Consulta para monitorar o status dos pedidos
+CREATE OR REPLACE TABLE order_status_monitor AS
+    SELECT
+        status,
+        COUNT(*) AS order_count,
+        SUM(total_price) AS total_value
+    FROM orders_stream
+    WINDOW TUMBLING (SIZE 5 MINUTES)
+    GROUP BY status
+    EMIT CHANGES;
+
+-- Consulta para calcular a receita por hora
+CREATE OR REPLACE TABLE hourly_revenue AS
+    SELECT
+        TIMESTAMPTOSTRING(WINDOWSTART, 'yyyy-MM-dd HH:mm:ss') AS window_start,
+        TIMESTAMPTOSTRING(WINDOWEND, 'yyyy-MM-dd HH:mm:ss') AS window_end,
+        SUM(total_price) AS total_revenue,
+        COUNT(*) AS order_count,
+        SUM(quantity) AS total_items_sold
+    FROM orders_stream
+    WINDOW TUMBLING (SIZE 1 HOUR)
+    GROUP BY 1, 2
+    EMIT CHANGES;
+
+-- Consulta para identificar clientes frequentes
+CREATE OR REPLACE TABLE frequent_customers AS
+    SELECT
+        customer_id,
+        COUNT(*) AS order_count,
+        SUM(total_price) AS total_spent
+    FROM orders_stream
+    WINDOW TUMBLING (SIZE 1 DAY)
+    GROUP BY customer_id
+    HAVING COUNT(*) >= 3  -- Clientes com 3 ou mais pedidos em um dia
+    EMIT CHANGES;
